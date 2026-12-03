@@ -10,10 +10,10 @@ const MAX_MSG_LEN = 800;
 const MAX_HISTORY = 12;
 
 export async function POST(req: Request) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  const model = process.env.GEMINI_MODEL || "gemini-3.6-flash";
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  const model = process.env.OPENROUTER_MODEL || "google/gemini-3.6-flash";
   if (!apiKey) {
-    return NextResponse.json({ error: "Server is missing GEMINI_API_KEY" }, { status: 500 });
+    return NextResponse.json({ error: "Server is missing OPENROUTER_API_KEY" }, { status: 500 });
   }
 
   let body: { profile?: Profile; profileId?: string | null; messages?: ChatMsg[] };
@@ -39,32 +39,36 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "No question sent" }, { status: 400 });
   }
 
-  // Gemini needs the conversation to start with a user turn.
+  // Start the conversation with a user turn.
   while (history.length && history[0].role !== "user") history.shift();
 
-  const contents = history.map((m) => ({
-    role: m.role === "user" ? "user" : "model",
-    parts: [{ text: m.text }],
-  }));
+  const messages = [
+    { role: "system", content: buildSystemPrompt(profile) },
+    ...history.map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text })),
+  ];
 
   let reply = "";
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: buildSystemPrompt(profile) }] },
-          contents,
-          generationConfig: { maxOutputTokens: 2048 },
-        }),
-      }
-    );
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        // Optional: shows your app name in your OpenRouter dashboard
+        "HTTP-Referer": process.env.SITE_URL || "https://sanjeevi.vercel.app",
+        "X-Title": "Sanjeevi",
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        max_tokens: 2048,
+        reasoning: { effort: "low" },
+      }),
+    });
 
     if (!res.ok) {
       const errText = await res.text();
-      console.error("Gemini error", res.status, errText);
+      console.error("OpenRouter error", res.status, errText);
       return NextResponse.json(
         { error: "Sanju is having trouble thinking right now. Please try again in a moment." },
         { status: 502 }
@@ -72,18 +76,14 @@ export async function POST(req: Request) {
     }
 
     const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts ?? [];
-    reply = parts
-      .filter((p: { text?: string; thought?: boolean }) => typeof p.text === "string" && !p.thought)
-      .map((p: { text: string }) => p.text)
-      .join("")
-      .trim();
+    const content = data?.choices?.[0]?.message?.content;
+    reply = (typeof content === "string" ? content : "").trim();
   } catch (e) {
-    console.error("Gemini request failed", e);
+    console.error("OpenRouter request failed", e);
     return NextResponse.json({ error: "Network problem. Please try again." }, { status: 502 });
   }
 
-  const outOfScope = !reply || reply.replace(/[^A-Z_]/g, "") === OUT_OF_SCOPE_TOKEN || reply.includes(OUT_OF_SCOPE_TOKEN);
+  const outOfScope = !reply || reply.includes(OUT_OF_SCOPE_TOKEN);
   const finalReply = outOfScope ? outOfScopeReply(profile.name) : reply;
 
   // Save the exchange (fire-and-forget style, never blocks the answer on failure)

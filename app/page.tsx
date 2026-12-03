@@ -6,7 +6,7 @@ import MessageText from "@/components/MessageText";
 import { Bandage, FirstAidKit, Heart, Stethoscope, WaterDrop } from "@/components/Illustrations";
 
 type Stage = "welcome" | "name" | "age" | "health" | "chat";
-type Msg = { role: "user" | "bot"; text: string; sorry?: boolean };
+type Msg = { role: "user" | "bot"; text: string; sorry?: boolean; image?: string /* small thumbnail for display */ };
 type Profile = { name: string; age: number; healthNotes: string };
 type Conversation = { id: string; title: string; updatedAt: number; messages: Msg[] };
 
@@ -41,6 +41,32 @@ function formatWhen(ts: number) {
 
 const HEALTH_CHIPS = ["Asthma", "Allergies", "Diabetes", "Migraine", "Low BP / High BP", "Skin issues"];
 
+/** Shrink a photo in the browser so uploads stay small and fast. Returns a JPEG data URL. */
+function resizeImage(file: File, maxSide: number, quality: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return reject(new Error("no canvas"));
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not read image"));
+    };
+    img.src = url;
+  });
+}
+
 const SUGGESTIONS = [
   "I have a headache 🤕",
   "How to treat a small cut? 🩹",
@@ -65,6 +91,9 @@ export default function Home() {
   const chatStartRef = useRef(0); // index where the real health chat begins (after onboarding)
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [photo, setPhoto] = useState<{ full: string; thumb: string } | null>(null);
+  const [photoError, setPhotoError] = useState("");
 
   // Returning user?
   useEffect(() => {
@@ -160,9 +189,28 @@ export default function Home() {
     await botSay("You can ask me anything about health, like a headache, a small cut, a fever, or how to sleep better. Tap an idea below or type your question.", 700);
   };
 
-  const askHealth = async (question: string) => {
-    const next: Msg[] = [...messages, { role: "user", text: question }];
+  const onPickPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setPhotoError("");
+    if (!file.type.startsWith("image/")) {
+      setPhotoError("Please choose a photo (JPG or PNG).");
+      return;
+    }
+    try {
+      const [full, thumb] = await Promise.all([resizeImage(file, 1280, 0.85), resizeImage(file, 320, 0.7)]);
+      setPhoto({ full, thumb });
+      inputRef.current?.focus();
+    } catch {
+      setPhotoError("Sorry, I couldn't open that photo. Try another one.");
+    }
+  };
+
+  const askHealth = async (question: string, image?: { full: string; thumb: string }) => {
+    const next: Msg[] = [...messages, { role: "user", text: question, ...(image ? { image: image.thumb } : {}) }];
     setMessages(next);
+    setPhoto(null);
     setLoading(true);
     try {
       const res = await fetch("/api/chat", {
@@ -171,7 +219,10 @@ export default function Home() {
         body: JSON.stringify({
           profile,
           profileId,
-          messages: next.slice(chatStartRef.current).map(({ role, text }) => ({ role, text })),
+          messages: next
+            .slice(chatStartRef.current)
+            .map(({ role, text, image: img }) => ({ role, text: img ? `[Sent a photo] ${text}` : text })),
+          image: image?.full,
         }),
       });
       const data = await res.json();
@@ -189,7 +240,14 @@ export default function Home() {
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const value = input.trim();
-    if (!value || loading) return;
+    if (loading) return;
+
+    if (stage === "chat" && photo) {
+      setInput("");
+      askHealth(value || "What is this medicine? 💊", photo);
+      return;
+    }
+    if (!value) return;
 
     if (stage === "name") {
       const name = value.replace(/[^\p{L}\p{M}\s.'-]/gu, "").trim().slice(0, 30);
@@ -376,6 +434,10 @@ export default function Home() {
               </div>
             )}
             <div className={`bubble ${m.role} ${m.sorry ? "sorry" : ""}`}>
+              {m.image && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img className="msg-photo" src={m.image} alt="Photo sent to Sanju" />
+              )}
               <MessageText text={m.text} />
             </div>
           </div>
@@ -419,6 +481,9 @@ export default function Home() {
                 {s}
               </button>
             ))}
+            <button className="chip photo-chip" onClick={() => fileRef.current?.click()}>
+              📷 Scan a medicine
+            </button>
           </div>
         )}
         <div ref={endRef} />
@@ -474,6 +539,28 @@ export default function Home() {
         </div>
       )}
 
+      {stage === "chat" && (photo || photoError) && (
+        <div className="photo-tray">
+          {photo ? (
+            <>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={photo.thumb} alt="Selected medicine photo" />
+              <div className="photo-tray-text">
+                <strong>Photo ready 💊</strong>
+                <span>Add a question (optional) and press send.</span>
+              </div>
+              <button className="btn tiny ghost" onClick={() => setPhoto(null)} aria-label="Remove photo">
+                ✕
+              </button>
+            </>
+          ) : (
+            <span className="photo-error">{photoError}</span>
+          )}
+        </div>
+      )}
+
+      <input ref={fileRef} type="file" accept="image/*" hidden onChange={onPickPhoto} />
+
       <form className="composer" onSubmit={onSubmit}>
         {stage === "health" ? (
           <>
@@ -496,16 +583,28 @@ export default function Home() {
           </>
         ) : (
           <>
+            {stage === "chat" && (
+              <button
+                type="button"
+                className="btn photo-btn"
+                onClick={() => fileRef.current?.click()}
+                disabled={loading}
+                aria-label="Add a photo of a medicine"
+                title="Scan a medicine"
+              >
+                📷
+              </button>
+            )}
             <input
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder={placeholder}
+              placeholder={photo ? "Ask about this medicine (optional)…" : placeholder}
               inputMode={stage === "age" ? "numeric" : "text"}
               maxLength={stage === "chat" ? 800 : 30}
               disabled={loading}
             />
-            <button type="submit" className="btn primary send" disabled={loading || !input.trim()} aria-label="Send">
+            <button type="submit" className="btn primary send" disabled={loading || (!input.trim() && !photo)} aria-label="Send">
               ➤
             </button>
           </>

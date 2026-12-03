@@ -8,6 +8,8 @@ type ChatMsg = { role: "user" | "bot"; text: string };
 
 const MAX_MSG_LEN = 800;
 const MAX_HISTORY = 12;
+const MAX_IMAGE_CHARS = 3_000_000; // ~2.2 MB image after base64
+const IMAGE_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 
 export async function POST(req: Request) {
   const apiKey = process.env.OPENROUTER_API_KEY;
@@ -16,7 +18,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Server is missing OPENROUTER_API_KEY" }, { status: 500 });
   }
 
-  let body: { profile?: Profile; profileId?: string | null; messages?: ChatMsg[] };
+  let body: { profile?: Profile; profileId?: string | null; messages?: ChatMsg[]; image?: string };
   try {
     body = await req.json();
   } catch {
@@ -39,12 +41,32 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "No question sent" }, { status: 400 });
   }
 
+  let image: string | undefined;
+  if (typeof body.image === "string" && body.image) {
+    if (body.image.length > MAX_IMAGE_CHARS || !IMAGE_RE.test(body.image)) {
+      return NextResponse.json({ error: "That photo is too big or not supported. Please try a JPG or PNG." }, { status: 400 });
+    }
+    image = body.image;
+  }
+
   // Start the conversation with a user turn.
   while (history.length && history[0].role !== "user") history.shift();
 
   const messages = [
     { role: "system", content: buildSystemPrompt(profile) },
-    ...history.map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text })),
+    ...history.map((m, i) => {
+      const isLastUser = i === history.length - 1 && m.role === "user";
+      if (isLastUser && image) {
+        return {
+          role: "user",
+          content: [
+            { type: "text", text: `${m.text}\n\n(The user attached a photo. Follow the PHOTOS rules.)` },
+            { type: "image_url", image_url: { url: image } },
+          ],
+        };
+      }
+      return { role: m.role === "user" ? "user" : "assistant", content: m.text };
+    }),
   ];
 
   let reply = "";
@@ -90,7 +112,7 @@ export async function POST(req: Request) {
   const supabase = getSupabase();
   if (supabase && body.profileId) {
     const { error } = await supabase.from("messages").insert([
-      { profile_id: body.profileId, role: "user", content: last.text },
+      { profile_id: body.profileId, role: "user", content: image ? `[📷 photo] ${last.text}` : last.text },
       { profile_id: body.profileId, role: "bot", content: finalReply, out_of_scope: outOfScope },
     ]);
     if (error) console.error("Supabase message insert failed:", error.message);

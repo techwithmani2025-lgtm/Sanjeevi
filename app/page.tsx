@@ -8,8 +8,36 @@ import { Bandage, FirstAidKit, Heart, Stethoscope, WaterDrop } from "@/component
 type Stage = "welcome" | "name" | "age" | "health" | "chat";
 type Msg = { role: "user" | "bot"; text: string; sorry?: boolean };
 type Profile = { name: string; age: number; healthNotes: string };
+type Conversation = { id: string; title: string; updatedAt: number; messages: Msg[] };
 
 const STORAGE_KEY = "sanjeevi_profile_v1";
+const HISTORY_PREFIX = "sanjeevi_history_v1:";
+const MAX_CONVERSATIONS = 50;
+
+const historyKey = (p: Profile) => `${HISTORY_PREFIX}${p.name.toLowerCase()}|${p.age}`;
+const newId = () =>
+  typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+
+function loadHistory(p: Profile): Conversation[] {
+  try {
+    const raw = localStorage.getItem(historyKey(p));
+    return raw ? (JSON.parse(raw) as Conversation[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function formatWhen(ts: number) {
+  const d = new Date(ts);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  const yest = new Date(today);
+  yest.setDate(today.getDate() - 1);
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (sameDay) return `Today, ${time}`;
+  if (d.toDateString() === yest.toDateString()) return `Yesterday, ${time}`;
+  return `${d.toLocaleDateString([], { day: "numeric", month: "short" })}, ${time}`;
+}
 
 const HEALTH_CHIPS = ["Asthma", "Allergies", "Diabetes", "Migraine", "Low BP / High BP", "Skin issues"];
 
@@ -31,6 +59,9 @@ export default function Home() {
   const [chips, setChips] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [saved, setSaved] = useState<{ profile: Profile; id: string | null } | null>(null);
+  const [history, setHistory] = useState<Conversation[]>([]);
+  const [convId, setConvId] = useState<string>("");
+  const [showHistory, setShowHistory] = useState(false);
   const chatStartRef = useRef(0); // index where the real health chat begins (after onboarding)
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -42,6 +73,28 @@ export default function Home() {
       if (raw) setSaved(JSON.parse(raw));
     } catch {}
   }, []);
+
+  // Save the current chat into history once the user has asked something
+  useEffect(() => {
+    if (stage !== "chat" || !convId || !profile.name) return;
+    const chatMsgs = messages.slice(chatStartRef.current);
+    const firstQ = chatMsgs.find((m) => m.role === "user");
+    if (!firstQ) return;
+    setHistory((prev) => {
+      const conv: Conversation = {
+        id: convId,
+        title: firstQ.text.slice(0, 60),
+        updatedAt: Date.now(),
+        messages: chatMsgs,
+      };
+      const next = [conv, ...prev.filter((c) => c.id !== convId)].slice(0, MAX_CONVERSATIONS);
+      try {
+        localStorage.setItem(historyKey(profile), JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -72,6 +125,8 @@ export default function Home() {
     if (!saved) return;
     setProfile(saved.profile);
     setProfileId(saved.id);
+    setHistory(loadHistory(saved.profile));
+    setConvId(newId());
     setStage("chat");
     chatStartRef.current = 0;
     setMessages([]);
@@ -91,6 +146,8 @@ export default function Home() {
       id = data.id ?? null;
     } catch {}
     setProfileId(id);
+    setHistory(loadHistory(p));
+    setConvId(newId());
     setMessages((m) => {
       chatStartRef.current = m.length;
       return m;
@@ -182,6 +239,34 @@ export default function Home() {
     await finishOnboarding({ ...profile, healthNotes: notes });
   };
 
+  const newChat = async () => {
+    if (loading) return;
+    setShowHistory(false);
+    chatStartRef.current = 0;
+    setConvId(newId());
+    setMessages([]);
+    await botSay(`New chat! 😊 What would you like to ask, **${profile.name}**?`, 400);
+  };
+
+  const openConversation = (c: Conversation) => {
+    if (loading) return;
+    chatStartRef.current = 0;
+    setConvId(c.id);
+    setMessages(c.messages);
+    setShowHistory(false);
+  };
+
+  const deleteConversation = (id: string) => {
+    setHistory((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      try {
+        localStorage.setItem(historyKey(profile), JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    if (id === convId) newChat();
+  };
+
   const resetAll = () => {
     try {
       localStorage.removeItem(STORAGE_KEY);
@@ -191,6 +276,9 @@ export default function Home() {
     setProfileId(null);
     setChips([]);
     setMessages([]);
+    setHistory([]);
+    setConvId("");
+    setShowHistory(false);
     chatStartRef.current = 0;
     setStage("welcome");
   };
@@ -268,9 +356,14 @@ export default function Home() {
             ))}
           </div>
         ) : (
-          <button className="btn tiny ghost" onClick={resetAll} title="Start over">
-            ↺ New user
-          </button>
+          <div className="header-actions">
+            <button className="btn tiny ghost" onClick={() => setShowHistory(true)} title="Past chats">
+              🕘 History{history.length ? ` (${history.length})` : ""}
+            </button>
+            <button className="btn tiny primary" onClick={newChat} disabled={loading} title="Start a new chat">
+              ＋ New chat
+            </button>
+          </div>
         )}
       </header>
 
@@ -330,6 +423,56 @@ export default function Home() {
         )}
         <div ref={endRef} />
       </section>
+
+      {showHistory && (
+        <div className="drawer-backdrop" onClick={() => setShowHistory(false)}>
+          <aside className="drawer" onClick={(e) => e.stopPropagation()} aria-label="Chat history">
+            <div className="drawer-head">
+              <strong>🕘 Past chats</strong>
+              <button className="btn tiny ghost" onClick={() => setShowHistory(false)} aria-label="Close">
+                ✕
+              </button>
+            </div>
+            <button className="btn primary drawer-new" onClick={newChat} disabled={loading}>
+              ＋ New chat
+            </button>
+            {history.length === 0 ? (
+              <div className="drawer-empty">
+                <Robot mood="think" size={70} />
+                <p>No past chats yet. Ask Sanju a question and it will show up here!</p>
+              </div>
+            ) : (
+              <ul className="conv-list">
+                {history.map((c) => (
+                  <li key={c.id} className={c.id === convId ? "conv active" : "conv"}>
+                    <button className="conv-open" onClick={() => openConversation(c)}>
+                      <span className="conv-title">{c.title}</span>
+                      <span className="conv-meta">
+                        {formatWhen(c.updatedAt)} · {(() => {
+                          const n = c.messages.filter((m) => m.role === "user").length;
+                          return `${n} question${n === 1 ? "" : "s"}`;
+                        })()}
+                      </span>
+                    </button>
+                    <button
+                      className="conv-del"
+                      onClick={() => deleteConversation(c.id)}
+                      aria-label="Delete this chat"
+                      title="Delete"
+                    >
+                      🗑
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="drawer-foot">
+              <span>Chats are saved on this device.</span>
+              <button className="btn tiny ghost" onClick={resetAll}>↺ Switch user</button>
+            </div>
+          </aside>
+        </div>
+      )}
 
       <form className="composer" onSubmit={onSubmit}>
         {stage === "health" ? (
